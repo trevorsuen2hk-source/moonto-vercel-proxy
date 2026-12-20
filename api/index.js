@@ -106,11 +106,13 @@ module.exports = async function handler(req, res) {
     try {
       const up = await fetch(target.toString(), { method: m, headers: headers, body: body });
       const txt = await up.text();
-      let data = txt;
-      if ((up.headers.get('content-type') || '').indexOf('json') >= 0) {
-        try { data = JSON.parse(txt); } catch (e) { data = { raw: txt }; }
-      }
-      return send(res, { ok: up.ok, status: up.status, data: data }, up.ok ? 200 : up.status);
+      // 原样透传上游响应：保留 OpenAI 原生结构（choices / data 在顶层），
+      // 这样标准 OpenAI SDK 与各类客户端无需解包即可直接使用。
+      res.statusCode = up.status;
+      Object.keys(CORS).forEach((k) => res.setHeader(k, CORS[k]));
+      const upCt = up.headers.get('content-type');
+      res.setHeader('Content-Type', upCt || 'application/json');
+      return res.end(txt);
     } catch (e) {
       return send(res, { ok: false, error: { code: 'UPSTREAM_ERROR', message: 'upstream failed' } }, 502);
     }
