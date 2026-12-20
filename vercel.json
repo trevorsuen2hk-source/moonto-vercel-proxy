@@ -1,0 +1,9 @@
+{
+  "rewrites": [
+    { "source": "/health", "destination": "/api/index?__path=/health" },
+    { "source": "/proxy", "destination": "/api/index?__path=/proxy" },
+    { "source": "/proxy/:path*", "destination": "/api/index?__path=/proxy/:path*" },
+    { "source": "/echo", "destination": "/api/index?__path=/echo" },
+    { "source": "/", "destination": "/api/index?__path=/" }
+  ]
+}
