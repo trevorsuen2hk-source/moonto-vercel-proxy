@@ -66,6 +66,23 @@ async function modelPrice(model) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+// 对外可见的模型白名单（后台「上架」的模型 slug 集合）。
+// 优先读 models:active SET；若为空（旧数据未 seed），退回用 model:*:price 的键推导。
+async function activeModels() {
+  try {
+    const set = await cmd('SMEMBERS', 'models:active');
+    if (Array.isArray(set) && set.length) return set.map(String);
+  } catch (e) { /* 落到下面的兼容分支 */ }
+  // 兼容旧数据：没有 models:active 时，从单价键推导（含所有上架过的模型）
+  try {
+    const keys = await cmd('KEYS', 'model:*:price');
+    if (Array.isArray(keys)) {
+      return keys.map((k) => String(k).replace(/^model:/, '').replace(/:price$/, ''));
+    }
+  } catch (e) {}
+  return [];
+}
+
 // 原子扣积分：成功返回新余额，不足返回 -1
 async function spendCredits(userId, cost) {
   const res = await cmd('EVAL', SPEND_LUA, 1, 'user:' + userId + ':credits', String(cost));
@@ -85,7 +102,7 @@ async function logUsage(entry) {
   } catch (e) { /* 日志失败不影响主流程 */ }
 }
 // 汇总为 up 对象，供下方主逻辑调用
-const up = { enabled, cmd, pipeline, keyOwner, keyStatus, userStatus, ipBan, modelPrice, spendCredits, refundCredits, logUsage };
+const up = { enabled, cmd, pipeline, keyOwner, keyStatus, userStatus, ipBan, modelPrice, activeModels, spendCredits, refundCredits, logUsage };
 
 
 const TARGET = process.env.TARGET_API_URL || '';
@@ -290,7 +307,21 @@ module.exports = async function handler(req, res) {
 
     try {
       const upResp = await fetch(target.toString(), { method: m, headers: headers, body: bodyBuf });
-      const txt = await upResp.text();
+      let txt = await upResp.text();
+
+      // ---------- /models：只返回后台上架的白名单模型，不再全量透传上游 ----------
+      if (m === 'GET' && sfx === 'models' && upResp.ok) {
+        try {
+          const allow = await up.activeModels();
+          if (Array.isArray(allow) && allow.length) {
+            const allowSet = new Set(allow.map(String));
+            const obj = JSON.parse(txt);
+            const all = Array.isArray(obj.data) ? obj.data : [];
+            const filtered = all.filter((one) => one && allowSet.has(String(one.id)));
+            txt = JSON.stringify({ object: 'list', data: filtered });
+          }
+        } catch (e) { /* 过滤失败则保留上游原样，避免 models 整体不可用 */ }
+      }
 
       // 多用户模式下：上游失败则退还积分
       if (MULTI && ctx && ctx.charged && !upResp.ok) {
