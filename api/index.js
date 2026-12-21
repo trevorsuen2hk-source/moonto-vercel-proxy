@@ -188,6 +188,16 @@ async function authorize(req, u, body) {
   return { userId, cost, charged, model, ip, token };
 }
 
+// 兼容多种路径前缀：/proxy（原）、/v1（行业标准）、/proxy/v1 与 /v1/proxy（部分客户端会自动补 /v1）
+// 返回剥掉前缀后的剩余路径；不是代理路径则返回 null。
+function relaySuffix(path) {
+  for (const pre of ['/proxy/v1', '/v1/proxy', '/proxy', '/v1']) {
+    if (path === pre) return ''
+    if (path.indexOf(pre + '/') === 0) return path.slice(pre.length)
+  }
+  return null
+}
+
 module.exports = async function handler(req, res) {
   const u = new URL(req.url || '/', 'http://localhost');
   const m = (req.method || 'GET').toUpperCase();
@@ -234,7 +244,8 @@ module.exports = async function handler(req, res) {
     }
   }
 
-  if (p === '/proxy' || p.indexOf('/proxy/') === 0) {
+  const relayPath = relaySuffix(p)
+  if (relayPath !== null) {
     if (!TARGET) return send(res, { ok: false, error: { code: 'TARGET_API_URL_MISSING', message: 'set TARGET_API_URL first' } }, 503);
     if (!REAL) return send(res, { ok: false, error: { code: 'API_KEY_MISSING', message: 'set API_KEY first' } }, 503);
 
@@ -264,7 +275,7 @@ module.exports = async function handler(req, res) {
       return send(res, { ok: false, error: { code: 'BAD_TARGET_URL', message: 'invalid TARGET_API_URL' } }, 500);
     }
 
-    let sfx = p === '/proxy' ? '' : p.slice(7);
+    let sfx = relayPath;
     while (sfx.charAt(0) === '/') sfx = sfx.slice(1);
     if (sfx) {
       let tp = target.pathname;

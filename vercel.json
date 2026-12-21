@@ -3,6 +3,8 @@
     { "source": "/health", "destination": "/api/index?__path=/health" },
     { "source": "/proxy", "destination": "/api/index?__path=/proxy" },
     { "source": "/proxy/:path*", "destination": "/api/index?__path=/proxy/:path*" },
+    { "source": "/v1", "destination": "/api/index?__path=/v1" },
+    { "source": "/v1/:path*", "destination": "/api/index?__path=/v1/:path*" },
     { "source": "/echo", "destination": "/api/index?__path=/echo" },
     { "source": "/", "destination": "/api/index?__path=/" }
   ]
