@@ -1,33 +1,39 @@
-// Upstash Redis REST 客户端（零依赖，使用全局 fetch）
-// 仅当 UPSTASH_REDIS_REST_URL 与 UPSTASH_REDIS_REST_TOKEN 都配置时启用。
+// ============================================================================
+// Moonto API Relay · 多上游分流 + 真流式 + 鉴权/积分/封禁（Vercel Serverless，零依赖）
+// ----------------------------------------------------------------------------
+// 环境变量：
+//   UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN   共享数据库（启用多用户模式）
+//   TARGET_API_URL + API_KEY                            默认上游 id=or（兼容旧配置）
+//   UPSTREAM_<ID>_URL + UPSTREAM_<ID>_KEY                额外上游，如 UPSTREAM_OC_URL
+//   PUBLIC_KEY                                          单 key 模式回滚备用
+//   ALLOWED_ORIGIN                                      CORS，默认 *
+//   ROUTES_CACHE_MS                                     路由表缓存毫秒，默认 0（实时）
+//   FETCH_TIMEOUT_MS                                    上游超时毫秒，默认 55000
+// ============================================================================
+
+// ---------- Upstash Redis REST 客户端 ----------
 const REST_URL = String(process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
-const REST_TOKEN = String(process.env.UPSTASH_REDIS_REST_TOKEN || '');
+const REST_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
 
 function enabled() {
   return !!(REST_URL && REST_TOKEN);
 }
-
 function headers() {
   return { 'Authorization': 'Bearer ' + REST_TOKEN, 'Content-Type': 'application/json' };
 }
-
-// 单命令：POST REST_URL，body 为 ["CMD", arg1, ...]
 async function cmd(...args) {
   const r = await fetch(REST_URL, { method: 'POST', headers: headers(), body: JSON.stringify(args) });
   const j = await r.json();
   if (j && j.error) throw new Error(String(j.error));
   return j ? j.result : null;
 }
-
-// 批量命令：POST REST_URL/pipeline，body 为二维数组；返回 result 数组
 async function pipeline(commands) {
   const r = await fetch(REST_URL + '/pipeline', { method: 'POST', headers: headers(), body: JSON.stringify(commands) });
   const arr = await r.json();
   return Array.isArray(arr) ? arr.map((x) => (x && x.error) ? null : (x ? x.result : null)) : [];
 }
 
-// 原子扣积分脚本：余额不足返回 -1，足够则扣减并返回新余额
-// 积分下限为 0：余额 < 需求量时一律拒绝，绝不为负。
+// 原子扣积分：余额不足返回 -1，足够则扣减并返回新余额（下限 0，绝不为负）
 const SPEND_LUA =
   "local c=tonumber(redis.call('GET',KEYS[1]) or '0');" +
   "local need=tonumber(ARGV[1]);" +
@@ -35,87 +41,82 @@ const SPEND_LUA =
   "redis.call('DECRBY',KEYS[1],need);" +
   "return c-need";
 
-// ---------- 高层封装 ----------
-
-// 查 key 归属：key:{key} 存 userId；返回 null 表示无效
-async function keyOwner(token) {
-  if (!token) return null;
-  return await cmd('GET', 'key:' + token);
-}
-
-// 查 key 状态：disabled 的 key 直接拒绝
-async function keyStatus(token) {
-  return await cmd('GET', 'keystatus:' + token);
-}
-
-// 查用户状态：banned / deleted 拒绝
-async function userStatus(userId) {
-  return await cmd('GET', 'user:' + userId + ':status');
-}
-
-// 查 IP 封禁：返回原因或 null
-async function ipBan(ip) {
-  if (!ip) return null;
-  return await cmd('GET', 'ipban:' + ip);
-}
-
-// 查模型单价（积分数）；不存在视为 0（免费）
+async function keyOwner(token) { if (!token) return null; return await cmd('GET', 'key:' + token); }
+async function keyStatus(token) { return await cmd('GET', 'keystatus:' + token); }
+async function userStatus(userId) { return await cmd('GET', 'user:' + userId + ':status'); }
+async function ipBan(ip) { if (!ip) return null; return await cmd('GET', 'ipban:' + ip); }
 async function modelPrice(model) {
   const v = await cmd('GET', 'model:' + model + ':price');
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
-
-// 对外可见的模型白名单（后台「上架」的模型 slug 集合）。
-// 优先读 models:active SET；若为空（旧数据未 seed），退回用 model:*:price 的键推导。
-async function activeModels() {
+// 权威白名单：只认 models:active SET；为空表示尚未初始化，绝不退回上游全量
+async function activeAllowlist() {
   try {
     const set = await cmd('SMEMBERS', 'models:active');
-    if (Array.isArray(set) && set.length) return set.map(String);
-  } catch (e) { /* 落到下面的兼容分支 */ }
-  // 兼容旧数据：没有 models:active 时，从单价键推导（含所有上架过的模型）
-  try {
-    const keys = await cmd('KEYS', 'model:*:price');
-    if (Array.isArray(keys)) {
-      return keys.map((k) => String(k).replace(/^model:/, '').replace(/:price$/, ''));
-    }
+    if (Array.isArray(set)) return set.map(String);
   } catch (e) {}
   return [];
 }
-
-// 原子扣积分：成功返回新余额，不足返回 -1
 async function spendCredits(userId, cost) {
   const res = await cmd('EVAL', SPEND_LUA, 1, 'user:' + userId + ':credits', String(cost));
   return Number(res);
 }
-
-// 退还积分（上游失败 / 网络异常）
 async function refundCredits(userId, cost) {
-  await cmd('INCRBY', 'user:' + userId + ':credits', String(cost));
+  try { await cmd('INCRBY', 'user:' + userId + ':credits', String(cost)); } catch (e) {}
 }
-
-// 记录调用日志（可选）
 async function logUsage(entry) {
   try {
     await cmd('LPUSH', 'usagelog', JSON.stringify(entry));
     await cmd('LTRIM', 'usagelog', 0, 999);
-  } catch (e) { /* 日志失败不影响主流程 */ }
+  } catch (e) {}
 }
-// 汇总为 up 对象，供下方主逻辑调用
-const up = { enabled, cmd, pipeline, keyOwner, keyStatus, userStatus, ipBan, modelPrice, activeModels, spendCredits, refundCredits, logUsage };
+// 多上游路由表：{ "对外模型ID": "上游ID" | ["上游ID",...] | [{up,model},...] }
+// 也兼容数组元素为对象：{ "up": "oc", "model": "上游真实模型ID" }，用于模型 ID 翻译。
+let _routesCache = null, _routesAt = 0;
+const ROUTES_CACHE_MS = Math.max(0, Number(process.env.ROUTES_CACHE_MS || 0));
+async function getRoutes() {
+  if (ROUTES_CACHE_MS > 0 && _routesCache && Date.now() - _routesAt < ROUTES_CACHE_MS) return _routesCache;
+  try {
+    const v = await cmd('GET', 'routes');
+    _routesCache = v ? JSON.parse(v) : {};
+    _routesAt = Date.now();
+    return _routesCache;
+  } catch (e) {
+    return _routesCache || {};
+  }
+}
+const up = {
+  enabled, cmd, pipeline, keyOwner, keyStatus, userStatus, ipBan, modelPrice,
+  activeAllowlist, spendCredits, refundCredits, logUsage, getRoutes,
+};
 
-
-const TARGET = process.env.TARGET_API_URL || '';
-const REAL = process.env.API_KEY || '';
+// ---------- 上游定义（凭据只在环境变量，不进 Redis） ----------
+const UPSTREAMS = {};
+const DEFAULT_URL = process.env.TARGET_API_URL || '';
+const DEFAULT_KEY = process.env.API_KEY || '';
+if (DEFAULT_URL) UPSTREAMS['or'] = { url: DEFAULT_URL, key: DEFAULT_KEY };
+for (const k of Object.keys(process.env)) {
+  const m = /^UPSTREAM_([A-Z0-9_]+)_URL$/.exec(k);
+  if (!m) continue;
+  const id = m[1].toLowerCase();
+  const url = String(process.env[k] || '').trim();
+  const key = String(process.env['UPSTREAM_' + m[1] + '_KEY'] || '').trim();
+  if (url) UPSTREAMS[id] = { url, key };
+}
+const UPSTREAM_IDS = Object.keys(UPSTREAMS);
+const DEFAULT_UP = UPSTREAMS['or'] ? 'or' : (UPSTREAM_IDS[0] || '');
+const MULTI = up.enabled();
 const PUB = process.env.PUBLIC_KEY || '';
 const ORIGIN = process.env.ALLOWED_ORIGIN || '*';
-// 多用户模式开关：配置了 Upstash 凭据即自动启用；否则退回单公开 Key 模式
-const MULTI = up.enabled();
+const FETCH_TIMEOUT_MS = Math.max(1000, Number(process.env.FETCH_TIMEOUT_MS || 55000));
 
+const EXPOSE_HEADERS = 'X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, OpenAI-Processing-Time';
 const CORS = {
   'Access-Control-Allow-Origin': ORIGIN,
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Moon-Token'
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Moon-Token, X-Requested-With, Accept, OpenAI-Organization, OpenAI-Project, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Package-Version, X-Stainless-Lang, X-Stainless-Retry-Count, X-Stainless-Timeout',
+  'Access-Control-Expose-Headers': EXPOSE_HEADERS,
 };
 
 function send(res, data, status) {
@@ -124,12 +125,9 @@ function send(res, data, status) {
   res.setHeader('Content-Type', 'application/json');
   res.end(JSON.stringify(data));
 }
-
-// OpenAI 兼容错误体
 function oaiError(res, status, message, code) {
   return send(res, { error: { message, type: 'invalid_request_error', code: code || 'invalid_request_error' } }, status);
 }
-
 function readBody(req) {
   return new Promise((resolve) => {
     const chunks = [];
@@ -137,7 +135,6 @@ function readBody(req) {
     req.on('end', () => resolve(Buffer.concat(chunks)));
   });
 }
-
 function tokenFrom(req, u) {
   const au = req.headers.authorization || '';
   let t = au.slice(0, 7).toLowerCase() === 'bearer ' ? au.slice(7).trim() : au.trim();
@@ -147,72 +144,274 @@ function tokenFrom(req, u) {
   return t;
 }
 
-// 多用户鉴权 + 积分检查。返回 {userId, cost} 或错误响应。
-async function authorize(req, u, body) {
+// 带超时的 fetch；调用方必须在 finally 里调 done() 释放定时器（流式需等流结束）
+function fetchTimed(url, opts) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), FETCH_TIMEOUT_MS);
+  const p = fetch(url, Object.assign({}, opts, { signal: ac.signal }));
+  return { p, done: () => clearTimeout(timer) };
+}
+
+// 多用户鉴权 + 白名单校验 + 积分预扣
+async function authorize(req, u, body, allow, enforceAllowlist) {
   const token = tokenFrom(req, u);
   if (!token) return { error: [401, '缺少 API 密钥，请在 Authorization 头提供 sk-moon- 密钥', 'missing_api_key'] };
 
-  let userId, keyState, userState;
+  let userId, keyState;
   try {
-    [userId, keyState, userState] = await Promise.all([
-      up.keyOwner(token),
-      up.keyStatus(token),
-      // keyOwner 拿到 userId 后才能查 user 状态，这里串行补查
-      Promise.resolve(null),
-    ]);
+    [userId, keyState] = await Promise.all([up.keyOwner(token), up.keyStatus(token)]);
   } catch (e) {
     return { error: [503, '数据库暂时不可用，请稍后重试', 'db_unavailable'] };
   }
   if (!userId) return { error: [401, 'API 密钥无效或已禁用', 'invalid_api_key'] };
   if (keyState && String(keyState) !== 'active') return { error: [401, 'API 密钥已禁用', 'key_disabled'] };
 
-  try {
-    userState = await up.userStatus(userId);
-  } catch (e) {
-    return { error: [503, '数据库暂时不可用，请稍后重试', 'db_unavailable'] };
-  }
+  let userState;
+  try { userState = await up.userStatus(userId); }
+  catch (e) { return { error: [503, '数据库暂时不可用，请稍后重试', 'db_unavailable'] }; }
   if (userState && (String(userState) === 'banned' || String(userState) === 'deleted')) {
     return { error: [403, '账号已被封禁，API 访问已停用', 'account_banned'] };
   }
 
-  // IP 封禁
-  const ip = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || '';
+  const ip = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || (req.socket && req.socket.remoteAddress) || '';
   if (ip) {
-    try {
-      const ban = await up.ipBan(ip);
-      if (ban) return { error: [403, 'IP 已被封禁', 'ip_banned'] };
-    } catch (e) { /* IP 查询失败不阻断 */ }
+    try { const ban = await up.ipBan(ip); if (ban) return { error: [403, 'IP 已被封禁', 'ip_banned'] }; }
+    catch (e) {}
   }
 
-  // 模型单价
   const model = body && typeof body.model === 'string' ? body.model : '';
-  let cost = 0;
-  if (model) {
-    try { cost = await up.modelPrice(model); } catch (e) { cost = 0; }
+  // 模型白名单校验：只有上架模型可调用；白名单为空时拒绝一切业务调用（绝不泄露全量）
+  if (enforceAllowlist && model) {
+    if (!allow.length) return { error: [503, '模型目录尚未初始化，请联系管理员', 'catalog_empty'] };
+    if (!allow.includes(model)) return { error: [403, '该模型未上架或已下架', 'model_unavailable'] };
   }
 
-  // 原子扣积分（仅 chat/completions 且单价 > 0）
+  let cost = 0;
+  if (model) { try { cost = await up.modelPrice(model); } catch (e) { cost = 0; } }
   let charged = false;
   if (cost > 0) {
     let left;
-    try { left = await up.spendCredits(userId, cost); } catch (e) {
-      return { error: [503, '积分系统暂时不可用，请稍后重试', 'db_unavailable'] };
-    }
+    try { left = await up.spendCredits(userId, cost); }
+    catch (e) { return { error: [503, '积分系统暂时不可用，请稍后重试', 'db_unavailable'] }; }
     if (left < 0) return { error: [402, '积分不足，请到控制台获取积分', 'insufficient_credits'] };
     charged = true;
   }
-
   return { userId, cost, charged, model, ip, token };
 }
 
-// 兼容多种路径前缀：/proxy（原）、/v1（行业标准）、/proxy/v1 与 /v1/proxy（部分客户端会自动补 /v1）
-// 返回剥掉前缀后的剩余路径；不是代理路径则返回 null。
+// 兼容多种路径前缀：/proxy、/v1、/proxy/v1、/v1/proxy
 function relaySuffix(path) {
   for (const pre of ['/proxy/v1', '/v1/proxy', '/proxy', '/v1']) {
-    if (path === pre) return ''
-    if (path.indexOf(pre + '/') === 0) return path.slice(pre.length)
+    if (path === pre) return '';
+    if (path.indexOf(pre + '/') === 0) return path.slice(pre.length);
   }
-  return null
+  return null;
+}
+
+// 根据路由表解析某模型的有序候选上游列表
+function resolveCandidates(model, routes) {
+  let entry = routes && routes[model];
+  if (entry === undefined) entry = DEFAULT_UP;
+  let items;
+  if (typeof entry === 'string') items = [entry];
+  else if (Array.isArray(entry)) items = entry;
+  else if (entry && typeof entry === 'object') items = [entry];
+  else items = [DEFAULT_UP];
+
+  const out = [];
+  for (const it of items) {
+    const id = typeof it === 'string' ? it : (it.up || it.id || DEFAULT_UP);
+    const def = UPSTREAMS[id];
+    if (!def) continue;
+    const targetModel = (it && typeof it === 'object' && it.model) ? it.model : model;
+    out.push({ id, url: def.url, key: def.key, model: targetModel });
+  }
+  return out;
+}
+
+// 平均供应：用 Redis 原子 INCR 做轮询起点，把列表旋转，保证多实例间也均匀
+async function rotateCandidates(cands, model) {
+  if (cands.length <= 1) return cands;
+  let start = 0;
+  try {
+    const n = await up.cmd('INCR', 'route:rr:' + model);
+    start = ((Number(n) - 1) % cands.length + cands.length) % cands.length;
+  } catch (e) {
+    start = Math.floor(Math.random() * cands.length);
+  }
+  return cands.slice(start).concat(cands.slice(0, start));
+}
+
+function buildTargetUrl(baseUrl, sfx, u) {
+  const t = new URL(String(baseUrl).replace(/\/+$/, ''));
+  let tp = t.pathname.replace(/\/+$/, '');
+  let s = String(sfx || '').replace(/^\/+/, '');
+  t.pathname = s ? (tp + '/' + s) : tp;
+  u.searchParams.forEach((v, k) => t.searchParams.append(k, v));
+  return t.toString();
+}
+
+function makeBody(bodyBuf, model, candModel) {
+  if (model === candModel || !bodyBuf) return bodyBuf;
+  try {
+    const o = JSON.parse(bodyBuf.toString());
+    o.model = candModel;
+    return Buffer.from(JSON.stringify(o));
+  } catch (e) { return bodyBuf; }
+}
+
+function makeHeaders(req, key) {
+  const h = {};
+  if (key) h['Authorization'] = 'Bearer ' + key;
+  const ct = req.headers['content-type'];
+  if (ct) h['Content-Type'] = ct;
+  return h;
+}
+
+// 真流式转发：逐块写出，不缓冲整个响应（SSE 边生成边到客户端）
+async function streamOut(upResp, res) {
+  res.statusCode = upResp.status;
+  Object.keys(CORS).forEach((k) => res.setHeader(k, CORS[k]));
+  const ct = upResp.headers.get('content-type');
+  if (ct) res.setHeader('Content-Type', ct);
+  ['x-ratelimit-limit', 'x-ratelimit-remaining', 'x-ratelimit-reset'].forEach((h) => {
+    const v = upResp.headers.get(h);
+    if (v) res.setHeader(h, v);
+  });
+  const body = upResp.body;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    let aborted = false;
+    const onClose = () => { aborted = true; try { reader.cancel(); } catch (e) {} };
+    res.on('close', onClose);
+    try {
+      while (true) {
+        const r = await reader.read();
+        if (r.done || aborted) break;
+        if (!res.writableEnded) res.write(Buffer.from(r.value));
+      }
+    } finally {
+      res.removeListener('close', onClose);
+      try { reader.releaseLock(); } catch (e) {}
+    }
+    if (!res.writableEnded) res.end();
+  } else {
+    const txt = await upResp.text();
+    if (!res.writableEnded) res.end(txt);
+  }
+}
+
+// GET /models：合并所有上游的模型元数据，按白名单输出对外 ID（不扣积分）
+async function serveModels(req, res, u, allow) {
+  const routes = await up.getRoutes();
+  const allowSet = new Set(allow);
+  const catalog = new Map();
+  await Promise.all(UPSTREAM_IDS.map(async (id) => {
+    const def = UPSTREAMS[id];
+    const url = buildTargetUrl(def.url, 'models', u);
+    const t = fetchTimed(url, { method: 'GET', headers: makeHeaders(req, def.key) });
+    try {
+      const r = await t.p;
+      if (!r.ok) return;
+      const j = await r.json();
+      if (Array.isArray(j.data)) {
+        for (const one of j.data) {
+          if (one && one.id) catalog.set(id + '|' + String(one.id), one);
+        }
+      }
+    } catch (e) {}
+    finally { t.done(); }
+  }));
+
+  const data = allow.map((wid) => {
+    const items = resolveCandidates(wid, routes);
+    // 优先用首个候选的上游真实 ID 取元数据；取不到则用最小对象兜底，保证列表不空
+    for (const c of items) {
+      const meta = catalog.get(c.id + '|' + c.model);
+      if (meta) return Object.assign({}, meta, { id: wid });
+    }
+    for (const [key, meta] of catalog.entries()) {
+      if (key.split('|')[1] === wid) return Object.assign({}, meta, { id: wid });
+    }
+    return { id: wid, object: 'model', created: 0, owned_by: 'moonto' };
+  });
+  return send(res, { object: 'list', data }, 200);
+}
+
+// 通用转发（含 chat/completions）：多候选轮询 + 429/5xx failover + 真流式 + 积分退还
+async function serveRelay(req, res, u, m, sfx, bodyBuf, body, ctx, routes, allow) {
+  const model = body && typeof body.model === 'string' ? body.model : '';
+  let cands = resolveCandidates(model, routes);
+  if (!cands.length) {
+    if (ctx && ctx.charged) await refundCredits(ctx.userId, ctx.cost);
+    return oaiError(res, 503, '没有可用的上游供应商', 'no_upstream');
+  }
+  cands = await rotateCandidates(cands, model);
+
+  let lastStatus = 502, lastBody = null, lastCt = null, lastHeaders = null;
+  let doneFlag = false;
+
+  for (const cand of cands) {
+    const url = buildTargetUrl(cand.url, sfx, u);
+    const cb = makeBody(bodyBuf, model, cand.model);
+    const t = fetchTimed(url, { method: m, headers: makeHeaders(req, cand.key), body: m === 'GET' ? undefined : cb });
+    let upResp;
+    try {
+      upResp = await t.p;
+    } catch (e) {
+      t.done();
+      lastStatus = 502;
+      continue; // 网络错误 → 试下一家
+    }
+
+    if (!upResp.ok) {
+      // 429 / 5xx / 4xx：记录并尝试下一家；最后一家则原样透传
+      lastStatus = upResp.status;
+      lastCt = upResp.headers.get('content-type');
+      lastHeaders = upResp.headers;
+      try { lastBody = await upResp.text(); } catch (e) { lastBody = null; }
+      t.done();
+      continue;
+    }
+
+    // 成功响应：真流式转发
+    try {
+      await streamOut(upResp, res);
+      t.done();
+      doneFlag = true;
+      if (ctx && ctx.charged) {
+        await logUsage({ at: new Date().toISOString(), userId: ctx.userId, model, cost: ctx.cost, ok: true, status: upResp.status, upstream: cand.id });
+      }
+      break;
+    } catch (e) {
+      t.done();
+      if (res.headersSent) { // 已开始写出，无法重试
+        doneFlag = true;
+        if (ctx && ctx.charged) await refundCredits(ctx.userId, ctx.cost);
+        break;
+      }
+      lastStatus = 502;
+      continue;
+    }
+  }
+
+  if (doneFlag) return;
+
+  // 全部候选失败：退还积分，透传最后一个上游的原始错误（保留 OpenAI 错误结构）
+  if (ctx && ctx.charged) {
+    await refundCredits(ctx.userId, ctx.cost);
+    await logUsage({ at: new Date().toISOString(), userId: ctx.userId, model, cost: ctx.cost, ok: false, status: lastStatus });
+  }
+  res.statusCode = lastStatus;
+  Object.keys(CORS).forEach((k) => res.setHeader(k, CORS[k]));
+  res.setHeader('Content-Type', lastCt || 'application/json');
+  if (lastHeaders) {
+    ['x-ratelimit-limit', 'x-ratelimit-remaining', 'x-ratelimit-reset'].forEach((h) => {
+      const v = lastHeaders.get(h);
+      if (v) res.setHeader(h, v);
+    });
+  }
+  return res.end(lastBody || JSON.stringify({ error: { message: '上游请求失败，请稍后重试', type: 'upstream_error', code: 'upstream_error' } }));
 }
 
 module.exports = async function handler(req, res) {
@@ -239,10 +438,12 @@ module.exports = async function handler(req, res) {
       data: {
         service: 'moonto-vercel-proxy',
         mode: MULTI ? 'multi-user' : 'single-key',
-        TARGET_API_URL_set: !!TARGET,
-        API_KEY_set: !!REAL,
-        PUBLIC_KEY_set: !!PUB,
+        upstreams: UPSTREAM_IDS,
+        default_upstream: DEFAULT_UP,
         UPSTASH_set: up.enabled(),
+        TARGET_API_URL_set: !!DEFAULT_URL,
+        API_KEY_set: !!DEFAULT_KEY,
+        PUBLIC_KEY_set: !!PUB,
       }
     }, 200);
   }
@@ -254,96 +455,46 @@ module.exports = async function handler(req, res) {
       return send(res, { ok: true, status: 200, data: { method: m, query: q } }, 200);
     }
     const b = await readBody(req);
-    try {
-      return send(res, { ok: true, status: 200, data: { method: m, body: JSON.parse(b.toString()) } }, 200);
-    } catch (e) {
-      return send(res, { ok: false, error: { code: 'INVALID_JSON', message: 'body must be JSON' } }, 400);
-    }
+    try { return send(res, { ok: true, status: 200, data: { method: m, body: JSON.parse(b.toString()) } }, 200); }
+    catch (e) { return send(res, { ok: false, error: { code: 'INVALID_JSON', message: 'body must be JSON' } }, 400); }
   }
 
-  const relayPath = relaySuffix(p)
+  const relayPath = relaySuffix(p);
   if (relayPath !== null) {
-    if (!TARGET) return send(res, { ok: false, error: { code: 'TARGET_API_URL_MISSING', message: 'set TARGET_API_URL first' } }, 503);
-    if (!REAL) return send(res, { ok: false, error: { code: 'API_KEY_MISSING', message: 'set API_KEY first' } }, 503);
+    if (!UPSTREAM_IDS.length) return send(res, { ok: false, error: { code: 'NO_UPSTREAM', message: 'set TARGET_API_URL or UPSTREAM_*_URL' } }, 503);
 
     const bodyBuf = m === 'POST' ? await readBody(req) : undefined;
     let body = null;
     if (bodyBuf && bodyBuf.length) {
       try { body = JSON.parse(bodyBuf.toString()); } catch (e) { body = null; }
     }
+    let sfx = relayPath;
+    while (sfx.charAt(0) === '/') sfx = sfx.slice(1);
 
+    const allow = MULTI ? await up.activeAllowlist() : [];
     let ctx = null;
-
     if (MULTI) {
-      // ---------- 多用户模式 ----------
-      ctx = await authorize(req, u, body);
+      ctx = await authorize(req, u, body, allow, true);
       if (ctx.error) return oaiError(res, ctx.error[0], ctx.error[1], ctx.error[2]);
     } else {
-      // ---------- 单公开 Key 模式（兼容旧链路） ----------
       if (!PUB) return send(res, { ok: false, error: { code: 'PUBLIC_KEY_MISSING', message: 'set PUBLIC_KEY first' } }, 503);
       const token = tokenFrom(req, u);
       if (token !== PUB) return oaiError(res, 401, 'bad public key', 'invalid_api_key');
     }
 
-    let target;
-    try {
-      target = new URL(TARGET);
-    } catch (e) {
-      return send(res, { ok: false, error: { code: 'BAD_TARGET_URL', message: 'invalid TARGET_API_URL' } }, 500);
+    const routes = await up.getRoutes();
+
+    // GET /models（含 /v1/models 等别名）：按白名单输出，不扣积分
+    if (m === 'GET' && sfx === 'models' && !allow.length) {
+      // 单 key 模式或白名单未初始化：返回空列表，绝不透传全量
+      if (!MULTI) return send(res, { object: 'list', data: [] }, 200);
+      return oaiError(res, 503, '模型目录尚未初始化，请联系管理员', 'catalog_empty');
+    }
+    if (m === 'GET' && sfx === 'models') {
+      return await serveModels(req, res, u, allow);
     }
 
-    let sfx = relayPath;
-    while (sfx.charAt(0) === '/') sfx = sfx.slice(1);
-    if (sfx) {
-      let tp = target.pathname;
-      while (tp.length > 1 && tp.charAt(tp.length - 1) === '/') tp = tp.slice(0, -1);
-      target.pathname = tp + '/' + sfx;
-    }
-    u.searchParams.forEach((v, k) => target.searchParams.append(k, v));
-
-    const headers = { 'Authorization': 'Bearer ' + REAL };
-    const ct = req.headers['content-type'];
-    if (ct) headers['Content-Type'] = ct;
-
-    try {
-      const upResp = await fetch(target.toString(), { method: m, headers: headers, body: bodyBuf });
-      let txt = await upResp.text();
-
-      // ---------- /models：只返回后台上架的白名单模型，不再全量透传上游 ----------
-      if (m === 'GET' && sfx === 'models' && upResp.ok) {
-        try {
-          const allow = await up.activeModels();
-          if (Array.isArray(allow) && allow.length) {
-            const allowSet = new Set(allow.map(String));
-            const obj = JSON.parse(txt);
-            const all = Array.isArray(obj.data) ? obj.data : [];
-            const filtered = all.filter((one) => one && allowSet.has(String(one.id)));
-            txt = JSON.stringify({ object: 'list', data: filtered });
-          }
-        } catch (e) { /* 过滤失败则保留上游原样，避免 models 整体不可用 */ }
-      }
-
-      // 多用户模式下：上游失败则退还积分
-      if (MULTI && ctx && ctx.charged && !upResp.ok) {
-        try { await up.refundCredits(ctx.userId, ctx.cost); } catch (e) { /* 退还失败需人工介入 */ }
-        try { await up.logUsage({ at: new Date().toISOString(), userId: ctx.userId, model: ctx.model, cost: ctx.cost, ok: false, status: upResp.status }); } catch (e) {}
-      } else if (MULTI && ctx && ctx.charged) {
-        try { await up.logUsage({ at: new Date().toISOString(), userId: ctx.userId, model: ctx.model, cost: ctx.cost, ok: true, status: upResp.status }); } catch (e) {}
-      }
-
-      // 原样透传上游响应：保留 OpenAI 原生结构（choices / data 在顶层）
-      res.statusCode = upResp.status;
-      Object.keys(CORS).forEach((k) => res.setHeader(k, CORS[k]));
-      const upCt = upResp.headers.get('content-type');
-      res.setHeader('Content-Type', upCt || 'application/json');
-      return res.end(txt);
-    } catch (e) {
-      // 网络异常同样退还积分
-      if (MULTI && ctx && ctx.charged) {
-        try { await up.refundCredits(ctx.userId, ctx.cost); } catch (e2) {}
-      }
-      return oaiError(res, 502, '上游请求失败：' + (e instanceof Error ? e.message : String(e)), 'upstream_error');
-    }
+    return await serveRelay(req, res, u, m, sfx, bodyBuf, body, ctx, routes, allow);
   }
 
   return send(res, { ok: false, error: { code: 'NOT_FOUND', message: 'unknown path' } }, 404);
