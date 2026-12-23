@@ -499,3 +499,4 @@ module.exports = async function handler(req, res) {
 
   return send(res, { ok: false, error: { code: 'NOT_FOUND', message: 'unknown path' } }, 404);
 };
+module.exports.config = { maxDuration: 60 };
