@@ -38,7 +38,6 @@ async function pipeline(commands) {
 //   KEYS[1]=user:{uid}:credits  KEYS[2]=keyused:{token}
 //   ARGV[1]=本次消耗  ARGV[2]=该密钥额度上限（0=不限）
 const SPEND_LUA =
-  "-- moonto:spend:v3;" +
   "local c=tonumber(redis.call('GET',KEYS[1]) or '0');" +
   "local need=tonumber(ARGV[1]);" +
   "if c<need then return -1 end;" +
@@ -85,7 +84,6 @@ async function spendCredits(userId, token, cost, quota) {
 }
 // 退款：同时把该密钥的累计已用额度减回（下限 0），避免失败请求白占额度
 const REFUND_LUA =
-  "-- moonto:refund:v3;" +
   "local c=tonumber(redis.call('GET',KEYS[1]) or '0');" +
   "local d=tonumber(ARGV[1]);" +
   "local v=c+d; if v<0 then v=0 end;" +
