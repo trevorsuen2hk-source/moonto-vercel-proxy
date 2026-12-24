@@ -247,7 +247,11 @@ function buildTargetUrl(baseUrl, sfx, u) {
   let tp = t.pathname.replace(/\/+$/, '');
   let s = String(sfx || '').replace(/^\/+/, '');
   t.pathname = s ? (tp + '/' + s) : tp;
-  u.searchParams.forEach((v, k) => t.searchParams.append(k, v));
+  // 跳过 Vercel rewrite / 应用内部参数，避免严格校验的上游（如 Gemini）因未知 query 报 400
+  u.searchParams.forEach((v, k) => {
+    if (k === 'path' || k === '__path' || k === '_token') return;
+    t.searchParams.append(k, v);
+  });
   return t.toString();
 }
 
